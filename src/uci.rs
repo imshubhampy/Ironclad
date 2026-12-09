@@ -1,4 +1,4 @@
-use crate::search::{SearchParams, Searcher, Tt};
+use crate::search::{SearchParams, Searcher, SharedState, Tt};
 use cozy_chess::{Board, Color};
 use std::io::{self, BufRead, Write};
 use std::str::FromStr;
@@ -124,18 +124,21 @@ fn time_budget(l: &Limits, side: Color, overhead: u64) -> Option<u64> {
 
 struct SearchHandle {
     stop: Arc<AtomicBool>,
-    handle: JoinHandle<()>,
+    handles: Vec<JoinHandle<()>>,
 }
 fn stop_search(handle: &mut Option<SearchHandle>) {
     if let Some(h) = handle.take() {
         h.stop.store(true, Ordering::Relaxed);
-        let _ = h.handle.join();
+        for thread in h.handles {
+            let _ = thread.join();
+        }
     }
 }
 
 const OPTIONS: &str = "id name Ironclad 0.1.0\nid author OpenAI\n\
     option name Hash type spin default 64 min 1 max 2048\n\
     option name Move Overhead type spin default 20 min 0 max 500\n\
+    option name Threads type spin default 1 min 1 max 64\n\
     uciok";
 
 pub fn run() {
@@ -143,6 +146,7 @@ pub fn run() {
     let mut board = Board::default();
     let mut hash_mb = 64usize;
     let mut overhead = 20u64;
+    let mut threads = 1usize;
     // Persistent hash table: survives across searches, cleared on ucinewgame.
     let mut tt: Option<Arc<Tt>> = None;
     // Hashes of the positions played before the root (repetition detection).
@@ -177,6 +181,7 @@ pub fn run() {
                                 }
                             }
                             "move overhead" => overhead = value.clamp(0, 500) as u64,
+                            "threads" => threads = value.clamp(1, 64) as usize,
                             _ => {}
                         }
                     }
@@ -242,20 +247,30 @@ pub fn run() {
                 let flag = Arc::new(AtomicBool::new(false));
                 let dl = Arc::new(Mutex::new(deadline));
                 let tt_arc = tt.get_or_insert_with(|| Arc::new(Tt::new(hash_mb))).clone();
-                let params = SearchParams {
-                    tt: tt_arc.clone(),
-                    stop: flag.clone(),
-                    deadline: dl.clone(),
-                    root_history: history.clone(),
-                    max_nodes: l.nodes,
-                };
-                let b = board.clone();
+                let shared = SharedState::new();
                 let depth = l.depth;
-                let handle = thread::spawn(move || {
-                    let mut s = Searcher::new(params);
-                    s.run(b, depth);
+                let handles = (0..threads)
+                    .map(|i| {
+                        let params = SearchParams {
+                            tt: tt_arc.clone(),
+                            stop: flag.clone(),
+                            deadline: dl.clone(),
+                            root_history: history.clone(),
+                            max_nodes: l.nodes,
+                            shared: shared.clone(),
+                            silent: i != 0,
+                        };
+                        let b = board.clone();
+                        thread::spawn(move || {
+                            let mut s = Searcher::new(params);
+                            s.run(b, depth);
+                        })
+                    })
+                    .collect();
+                search = Some(SearchHandle {
+                    stop: flag,
+                    handles,
                 });
-                search = Some(SearchHandle { stop: flag, handle });
             }
             "stop" => stop_search(&mut search),
             "quit" => {

@@ -1,7 +1,7 @@
 use crate::chess::{is_capture, is_castling, is_en_passant};
 use cozy_chess::{Board, Move, Piece};
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -107,6 +107,34 @@ fn move_index(mv: Move) -> usize {
     mv.from as usize * 64 + mv.to as usize
 }
 
+/// State shared by every thread of one search: node budget, the best root
+/// move found so far, and the output flag. Heuristics stay thread-local.
+#[derive(Clone)]
+pub struct SharedState {
+    pub nodes: Arc<AtomicU64>,
+    /// (move, score, depth) of the deepest fully searched iteration.
+    pub best: Arc<Mutex<(Option<Move>, i32, u8)>>,
+}
+
+impl SharedState {
+    pub fn new() -> Self {
+        Self {
+            nodes: Arc::new(AtomicU64::new(0)),
+            best: Arc::new(Mutex::new((None, 0, 0))),
+        }
+    }
+    fn publish(&self, mv: Option<Move>, score: i32, depth: u8) {
+        if let Ok(mut slot) = self.best.lock() {
+            if depth > slot.2 {
+                *slot = (mv, score, depth);
+            }
+        }
+    }
+    fn best_move(&self) -> Option<Move> {
+        self.best.lock().ok().and_then(|slot| slot.0)
+    }
+}
+
 /// Shared state passed to the asynchronous search.
 #[derive(Clone)]
 pub struct SearchParams {
@@ -117,18 +145,26 @@ pub struct SearchParams {
     pub root_history: Vec<u64>,
     /// Hard node budget for the search; `u64::MAX` means unlimited.
     pub max_nodes: u64,
+    pub shared: SharedState,
+    /// Helper threads search silently; only the main thread emits UCI output.
+    pub silent: bool,
 }
 
 pub struct Searcher {
     tt: Arc<Tt>,
-    nodes: u64,
+    nodes: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     deadline: Arc<Mutex<Option<Instant>>>,
     max_nodes: u64,
+    shared: SharedState,
+    silent: bool,
     started: Instant,
     killers: [[Option<Move>; 2]; MAX_PLY],
     history: [[[i32; 64]; 64]; 2],
     counters: [[Option<Move>; 4096]; 2],
+    /// Static evaluation from the same side two plies ago, for the
+    /// "improving" heuristic used by pruning and reductions.
+    static_eval: [i32; MAX_PLY],
 
     root_best: Option<Move>,
     seldepth: usize,
@@ -141,14 +177,17 @@ impl Searcher {
     pub fn new(p: SearchParams) -> Self {
         Self {
             tt: p.tt,
-            nodes: 0,
+            nodes: p.shared.nodes.clone(),
             stop: p.stop,
             deadline: p.deadline,
             max_nodes: p.max_nodes,
+            shared: p.shared,
+            silent: p.silent,
             started: Instant::now(),
             killers: [[None; 2]; MAX_PLY],
             history: [[[0; 64]; 64]; 2],
             counters: [[None; 4096]; 2],
+            static_eval: [0; MAX_PLY],
             root_best: None,
             seldepth: 0,
             root_history: p.root_history,
@@ -165,10 +204,11 @@ impl Searcher {
             .unwrap_or(false)
     }
     fn poll(&mut self) -> bool {
-        if self.nodes > self.max_nodes {
+        let nodes = self.nodes.load(Ordering::Relaxed);
+        if nodes > self.max_nodes {
             self.stop.store(true, Ordering::Relaxed);
         }
-        if self.nodes & 2047 == 0 && self.stopped() {
+        if nodes & 2047 == 0 && self.stopped() {
             self.stop.store(true, Ordering::Relaxed);
         }
         self.stop.load(Ordering::Relaxed)
@@ -200,20 +240,40 @@ impl Searcher {
         false
     }
     fn draw_score(&self, board: &Board, key: u64, ply: usize, fictional: bool) -> Option<i32> {
-        if !self.is_draw(board, key, ply, fictional) {
-            return None;
+        if self.is_draw(board, key, ply, fictional) {
+            // Checkmate takes precedence over the fifty-move and repetition draws.
+            return Some(
+                if !board.checkers().is_empty() && !board.generate_moves(|_| true) {
+                    -MATE + ply as i32
+                } else {
+                    0
+                },
+            );
         }
-        // Checkmate takes precedence over the fifty-move and repetition draws.
-        if !board.checkers().is_empty() && !board.generate_moves(|_| true) {
-            Some(-MATE + ply as i32)
-        } else {
-            Some(0)
+        // Insufficient material is a dead draw regardless of the clock. The
+        // cheap piece-count gate keeps this off the hot path in normal games.
+        if ply > 0 && board.occupied().len() <= 4 && Self::insufficient_material(board) {
+            return Some(0);
         }
+        None
     }
     fn generate(board: &Board) -> Vec<Move> {
         let mut out = Vec::with_capacity(64);
         board.generate_moves(|group| {
             out.extend(group);
+            false
+        });
+        out
+    }
+    /// Captures and promotions only, for quiescence outside of check.
+    fn generate_captures(board: &Board) -> Vec<Move> {
+        let mut out = Vec::with_capacity(16);
+        board.generate_moves(|group| {
+            for mv in group {
+                if crate::chess::is_capture(board, mv) || mv.promotion.is_some() {
+                    out.push(mv);
+                }
+            }
             false
         });
         out
@@ -226,6 +286,36 @@ impl Searcher {
         }
         let minors = (board.pieces(Piece::Knight) | board.pieces(Piece::Bishop)) & own;
         minors.len() >= 2
+    }
+    /// Positions no sequence of legal moves can mate from: bare kings, a lone
+    /// minor, or a single bishop each on the same colour complex.
+    fn insufficient_material(board: &Board) -> bool {
+        if !board.pieces(Piece::Pawn).is_empty()
+            || !board.pieces(Piece::Rook).is_empty()
+            || !board.pieces(Piece::Queen).is_empty()
+        {
+            return false;
+        }
+        let bishops = board.pieces(Piece::Bishop);
+        let knights = board.pieces(Piece::Knight);
+        if bishops.len() + knights.len() <= 1 {
+            return true;
+        }
+        if knights.is_empty() && bishops.len() == 2 {
+            // One bishop per side: a draw only when both sit on the same
+            // coloured complex.
+            let mut square_color = [None; 2];
+            for square in bishops {
+                if let Some(color) = board.color_on(square) {
+                    square_color[usize::from(color == cozy_chess::Color::White)] =
+                        Some((square.file() as usize + square.rank() as usize) % 2);
+                }
+            }
+            if let (Some(white), Some(black)) = (square_color[0], square_color[1]) {
+                return white == black;
+            }
+        }
+        false
     }
     fn capture_value(board: &Board, mv: Move) -> i32 {
         let victim = if is_en_passant(board, mv) {
@@ -398,7 +488,7 @@ impl Searcher {
         ply: usize,
         fictional: bool,
     ) -> i32 {
-        self.nodes += 1;
+        self.nodes.fetch_add(1, Ordering::Relaxed);
         self.seldepth = self.seldepth.max(ply);
         if self.poll() {
             return crate::eval::evaluate(board);
@@ -428,16 +518,23 @@ impl Searcher {
             }
             alpha = alpha.max(stand);
         }
-        let mut moves = Self::generate(board);
+        let mut moves = if in_check {
+            Self::generate(board)
+        } else {
+            Self::generate_captures(board)
+        };
         if moves.is_empty() {
-            return if in_check { -MATE + ply as i32 } else { 0 };
+            return if in_check {
+                -MATE + ply as i32
+            } else if board.generate_moves(|_| true) {
+                alpha
+            } else {
+                0
+            };
         }
         let tt_move = self.tt.probe(key).and_then(|e| e.best);
         self.order(board, &mut moves, tt_move, ply);
         for mv in moves {
-            if !in_check && !is_capture(board, mv) && mv.promotion.is_none() {
-                continue;
-            }
             let mut child = board.clone();
             child.play_unchecked(mv);
             // Delta pruning: skip quiet captures that can't realistically
@@ -476,7 +573,7 @@ impl Searcher {
         if depth <= 0 {
             return self.quiescence(board, alpha, beta, ply, fictional);
         }
-        self.nodes += 1;
+        self.nodes.fetch_add(1, Ordering::Relaxed);
         self.seldepth = self.seldepth.max(ply);
         if self.poll() {
             return crate::eval::evaluate(board);
@@ -495,23 +592,33 @@ impl Searcher {
 
         let original_alpha = alpha;
         let hit = self.tt.probe(key);
-        if let Some(e) = hit {
-            if !pv && e.depth as i32 >= depth {
-                let score = Self::tt_score(e.score, ply);
-                match e.bound {
-                    Bound::Exact => return score,
-                    Bound::Lower if score >= beta => return score,
-                    Bound::Upper if score <= alpha => return score,
-                    _ => {}
+        if excluded.is_none() {
+            if let Some(e) = hit {
+                if !pv && e.depth as i32 >= depth {
+                    let score = Self::tt_score(e.score, ply);
+                    match e.bound {
+                        Bound::Exact => return score,
+                        Bound::Lower if score >= beta => return score,
+                        Bound::Upper if score <= alpha => return score,
+                        _ => {}
+                    }
                 }
             }
         }
         let in_check = !board.checkers().is_empty();
+        let static_eval = if in_check {
+            -INF
+        } else {
+            crate::eval::evaluate(board)
+        };
+        self.static_eval[ply] = static_eval;
+        let improving = ply >= 2 && static_eval > self.static_eval[ply - 2];
 
         // Null-move pruning: pass when the position is quiet and we have
         // non-pawn material (zugzwang-prone endgames are excluded). Deeper
         // cutoffs are verified by a normal re-search.
-        if ply > 0
+        if excluded.is_none()
+            && ply > 0
             && depth >= 3
             && !in_check
             && beta > -MATE + 1000
@@ -553,9 +660,9 @@ impl Searcher {
         // Reverse futility (static null move) and razoring on quiet,
         // non-PV nodes. Pruning is disabled at the root so every root search
         // still produces a move.
-        if ply > 0 && !in_check && !pv && depth <= 6 {
-            let static_eval = crate::eval::evaluate(board);
-            if beta < MATE - 1000 && static_eval - (80 + 100 * depth) >= beta {
+        if excluded.is_none() && ply > 0 && !in_check && !pv && depth <= 6 {
+            let margin = 80 + 100 * depth + if improving { 0 } else { 30 };
+            if beta < MATE - 1000 && static_eval - margin >= beta {
                 return if board.generate_moves(|_| true) {
                     beta
                 } else {
@@ -585,8 +692,24 @@ impl Searcher {
             let castling = is_castling(board, mv);
             let mut child = board.clone();
             child.play_unchecked(mv);
-            legal += 1;
             let gives_check = !child.checkers().is_empty();
+            let quiet = !capture && mv.promotion.is_none();
+            // Futility and late-move pruning on quiet, non-check moves. The
+            // first legal move is always searched so the score stays sound.
+            if quiet
+                && !gives_check
+                && !in_check
+                && !pv
+                && ply > 0
+                && depth <= 3
+                && legal > 0
+                && ((!improving && static_eval + 200 * depth <= alpha)
+                    || (legal > 4 + depth * 4
+                        && self.history[history_side][mv.from as usize][mv.to as usize] < 0))
+            {
+                continue;
+            }
+            legal += 1;
             let mut next_depth = depth - 1;
             if gives_check && depth >= 2 && ply < 8 {
                 next_depth += 1;
@@ -594,19 +717,27 @@ impl Searcher {
             let score = if i == 0 {
                 // Singular extension: if no alternative reaches alpha on its
                 // own, the PV move is singular and deserves an extra depth.
-                if pv && depth >= 10 && !capture && !gives_check {
-                    let probe = self.search(
-                        &child,
-                        depth - 2,
-                        alpha,
-                        alpha + 1,
-                        ply + 1,
-                        false,
-                        fictional,
-                        Some(mv),
-                    );
-                    if probe < alpha + 1 {
-                        next_depth += 1;
+                let singular_entry = hit.filter(|entry| {
+                    entry.best == Some(mv)
+                        && entry.depth as i32 >= depth - 2
+                        && matches!(entry.bound, Bound::Exact | Bound::Lower)
+                });
+                if pv && ply > 0 && depth >= 8 && !capture && !gives_check && excluded.is_none() {
+                    if let Some(entry) = singular_entry {
+                        let tt_score = Self::tt_score(entry.score, ply);
+                        let probe = self.search(
+                            board,
+                            depth - 1,
+                            tt_score - 2 * depth,
+                            tt_score - 2 * depth + 1,
+                            ply,
+                            false,
+                            fictional,
+                            Some(mv),
+                        );
+                        if probe < tt_score - 2 * depth {
+                            next_depth += 1;
+                        }
                     }
                 }
                 -self.search(
@@ -624,12 +755,23 @@ impl Searcher {
                 let mut red = 0i32;
                 if depth >= 3 {
                     if i >= 4 && !capture && !pawn_move && !castling && !in_check && !gives_check {
-                        red = 1 + (i >= 10 && depth >= 6) as i32;
-                        if self.history[history_side][mv.from as usize][mv.to as usize]
-                            < -HISTORY_LIMIT / 4
-                        {
+                        // Deeper reductions for late moves at higher depth: the
+                        // reduced search is re-searched in full if it beats
+                        // alpha, so this is fail-safe.
+                        red = 1
+                            + (i >= 8) as i32
+                            + (i >= 16 && depth >= 6) as i32
+                            + (i >= 24 && depth >= 10) as i32;
+                        if improving {
+                            red = red.saturating_sub(1);
+                        }
+                        let hist = self.history[history_side][mv.from as usize][mv.to as usize];
+                        if hist > HISTORY_LIMIT / 2 {
+                            red = red.saturating_sub(1);
+                        } else if hist < -HISTORY_LIMIT / 4 {
                             red += 1;
                         }
+                        red = red.min((depth - 1).max(0));
                     } else if is_capture(board, mv) && Self::static_exchange(board, mv) < 0 {
                         red = 1;
                     }
@@ -679,7 +821,7 @@ impl Searcher {
             }
             if score > alpha {
                 alpha = score;
-                if ply == 0 {
+                if ply == 0 && excluded.is_none() {
                     self.root_best = Some(mv);
                 }
             }
@@ -711,14 +853,18 @@ impl Searcher {
         } else {
             Bound::Exact
         };
-        self.store(key, best_move, best_score, depth, bound, ply);
+        // Singular probes search with an excluded move; their scores and
+        // bounds are not valid TT entries for the real position.
+        if excluded.is_none() && !self.stop.load(Ordering::Relaxed) {
+            self.store(key, best_move, best_score, depth, bound, ply);
+        }
         best_score
     }
     pub fn run(&mut self, board: Board, max_depth: usize) {
         let mut best = Self::generate(&board).first().copied();
         let mut prev = 0;
         for depth in 1..=max_depth.min(120) {
-            if self.stopped() || self.nodes > self.max_nodes {
+            if self.stopped() || self.nodes.load(Ordering::Relaxed) > self.max_nodes {
                 break;
             }
             self.seldepth = 0;
@@ -736,20 +882,24 @@ impl Searcher {
                     break;
                 }
                 if score <= alpha && alpha > -INF {
-                    eprintln!(
-                        "info string aspiration depth {} score {}: lowering window",
-                        depth,
-                        score_uci(score)
-                    );
+                    if !self.silent {
+                        eprintln!(
+                            "info string aspiration depth {} score {}: lowering window",
+                            depth,
+                            score_uci(score)
+                        );
+                    }
                     alpha = -INF;
                     continue;
                 }
                 if score >= beta && beta < INF {
-                    eprintln!(
-                        "info string aspiration depth {} score {}: raising window",
-                        depth,
-                        score_uci(score)
-                    );
+                    if !self.silent {
+                        eprintln!(
+                            "info string aspiration depth {} score {}: raising window",
+                            depth,
+                            score_uci(score)
+                        );
+                    }
                     beta = INF;
                     continue;
                 }
@@ -760,24 +910,34 @@ impl Searcher {
             }
             best = self.root_best.or(best);
             prev = score;
-            let elapsed = self.started.elapsed().as_millis().max(1);
-            let pv = self.extract_pv(&board, depth);
-            println!(
-                "info depth {} seldepth {} score {} nodes {} nps {} hashfull {} time {} pv {}",
-                depth,
-                self.seldepth,
-                score_uci(score),
-                self.nodes,
-                self.nodes as u128 * 1000 / elapsed,
-                self.tt.hashfull(),
-                elapsed,
-                crate::chess::format_pv(&board, &pv)
-            );
-            let _ = io::stdout().flush();
+            self.shared.publish(best, score, depth as u8);
+            if !self.silent {
+                let nodes = self.nodes.load(Ordering::Relaxed);
+                let elapsed = self.started.elapsed().as_millis().max(1);
+                let pv = self.extract_pv(&board, depth);
+                println!(
+                    "info depth {} seldepth {} score {} nodes {} nps {} hashfull {} time {} pv {}",
+                    depth,
+                    self.seldepth,
+                    score_uci(score),
+                    nodes,
+                    nodes as u128 * 1000 / elapsed,
+                    self.tt.hashfull(),
+                    elapsed,
+                    crate::chess::format_pv(&board, &pv)
+                );
+                let _ = io::stdout().flush();
+            }
+            // A forced mate is proven: no deeper iteration can improve on it.
             if score.abs() > MATE - 1000 {
+                self.stop.store(true, Ordering::Relaxed);
                 break;
             }
         }
+        if self.silent {
+            return;
+        }
+        let best = self.shared.best_move().or(best);
         println!(
             "bestmove {}",
             best.map_or_else(
@@ -871,5 +1031,35 @@ fn score_uci(score: i32) -> String {
         )
     } else {
         format!("cp {}", score)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Searcher;
+    use cozy_chess::Board;
+
+    fn insufficient(fen: &str) -> bool {
+        Searcher::insufficient_material(&fen.parse::<Board>().unwrap())
+    }
+
+    #[test]
+    fn insufficient_material_detects_dead_positions() {
+        // Bare kings and a single minor cannot mate.
+        assert!(insufficient("8/8/8/4k3/8/8/8/4K3 w - - 0 1"));
+        assert!(insufficient("8/8/8/4k3/8/8/8/4KB2 w - - 0 1"));
+        assert!(insufficient("8/8/8/4k3/8/8/8/4KN2 w - - 0 1"));
+        // Single bishops on the same colour complex are a dead draw.
+        assert!(insufficient("2b5/8/8/4k3/8/8/8/4KB2 w - - 0 1"));
+    }
+
+    #[test]
+    fn insufficient_material_rejects_winning_or_uneven_material() {
+        // Opposite-coloured single bishops can still hide a mate.
+        assert!(!insufficient("5b2/8/8/4k3/8/8/8/4KB2 w - - 0 1"));
+        // Two knights for one side (and a rook/pawn) are not automatic draws.
+        assert!(!insufficient("8/8/8/4k3/8/8/8/2N1KN2 w - - 0 1"));
+        assert!(!insufficient("8/8/8/4k3/8/8/8/4KR2 w - - 0 1"));
+        assert!(!insufficient("8/8/8/4k3/8/8/4P3/4K3 w - - 0 1"));
     }
 }

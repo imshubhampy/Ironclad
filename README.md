@@ -1,6 +1,6 @@
 # Ironclad
 
-Ironclad is a UCI-compatible chess engine written in Rust. It uses `cozy-chess` for fast,car legal bitboard move generation and implements its own iterative-deepening principal-variation search.
+Ironclad is a UCI-compatible chess engine written in Rust. It uses `cozy-chess` for fast, correct legal bitboard move generation and implements its own iterative-deepening principal-variation search.
 
 ## Build
 
@@ -18,6 +18,7 @@ Options:
 
 - `Hash` (default 64 MB, range 1-2048)
 - `Move Overhead` (default 20 ms)
+- `Threads` (default 1, range 1-64)
 
 Typical terminal session:
 
@@ -33,11 +34,11 @@ go depth 12
 - Legal move generation and incremental Zobrist hashing from cozy-chess.
 - Tapered material and piece-square evaluation (white-relative PSTs) with mobility, pawn structure (doubled, isolated, backward, connected, open-file, holes, passed), outposts, blocked bishops, space, king danger, and a home-square king penalty.
 - Iterative deepening, aspiration windows, principal-variation search, alpha-beta pruning, and quiescence search.
-- Search improvements: singular extension for singular PV moves, counter-move heuristic, adaptive late-move reductions (history-based, losing-exchange captures), and SEE-based quiescence delta pruning.
+- Search improvements: singular extension for singular PV moves, counter-move heuristic, adaptive late-move reductions (history-based, losing-exchange captures, eval-trend aware), futility and late-move pruning, and SEE-based quiescence delta pruning with capture-only generation.
 - Exchange-aware capture ordering, promotions, hash/PV moves, killers, counter moves, and rewarded/penalized quiet-move history.
 - Persistent transposition table with exact/lower/upper bounds and mate-distance normalization; supports `go nodes N`.
-- Repetition and fifty-move draw handling in both full-width and quiescence search; pruning avoids checks and low-material zugzwang positions.
-- Asynchronous search so the UCI loop can receive `stop` while thinking; progress reported via `info` lines with depth, seldepth, score, nodes, nps, hashfull, time, and pv.
+- Repetition, fifty-move and insufficient-material draw handling in both full-width and quiescence search; pruning avoids checks and low-material zugzwang positions.
+- Asynchronous, multi-threaded Lazy SMP search: helper threads share the transposition table, node budget and best-root result while keeping thread-local killers/history/counters; progress reported by the main thread via `info` lines with depth, seldepth, score, nodes, nps, hashfull, time, and pv.
 
 ## License
 
