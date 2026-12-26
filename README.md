@@ -32,10 +32,16 @@ go depth 12
 ## Engine design
 
 - Legal move generation and incremental Zobrist hashing from cozy-chess.
+<<<<<<< HEAD
 - Tapered material and piece-square evaluation (white-relative PSTs) with mobility, pawn structure (doubled, isolated, backward, connected, open-file, holes, passed with endgame king support and blockade), outposts, blocked bishops, space, king danger, and a home-square king penalty.
 - Iterative deepening, aspiration windows, principal-variation search, alpha-beta pruning, and quiescence search.
 - Search improvements: singular extension for singular PV moves, counter-move heuristic, adaptive late-move reductions (history-based, losing-exchange captures, eval-trend aware), futility and late-move pruning, and SEE-based quiescence delta pruning with capture-only generation.
 - Mate-distance pruning in full-width and quiescence search bounds mate scores by remaining plies.
+=======
+- Tapered material and piece-square evaluation (white-relative PSTs) with mobility, pawn structure (doubled, isolated, backward, connected, open-file, holes, passed), outposts, blocked bishops, space, king danger, and a home-square king penalty.
+- Iterative deepening, aspiration windows, principal-variation search, alpha-beta pruning, and quiescence search.
+- Search improvements: singular extension for singular PV moves, counter-move heuristic, adaptive late-move reductions (history-based, losing-exchange captures, eval-trend aware), futility and late-move pruning, and SEE-based quiescence delta pruning with capture-only generation.
+>>>>>>> origin/master
 - Exchange-aware capture ordering, promotions, hash/PV moves, killers, counter moves, and rewarded/penalized quiet-move history.
 - Persistent transposition table with exact/lower/upper bounds and mate-distance normalization; supports `go nodes N`.
 - Repetition, fifty-move and insufficient-material draw handling in both full-width and quiescence search; pruning avoids checks and low-material zugzwang positions.

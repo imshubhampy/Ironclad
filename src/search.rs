@@ -205,7 +205,11 @@ impl Searcher {
     }
     fn poll(&mut self) -> bool {
         let nodes = self.nodes.load(Ordering::Relaxed);
+<<<<<<< HEAD
         if nodes >= self.max_nodes {
+=======
+        if nodes > self.max_nodes {
+>>>>>>> origin/master
             self.stop.store(true, Ordering::Relaxed);
         }
         if nodes & 2047 == 0 && self.stopped() {
@@ -416,6 +420,7 @@ impl Searcher {
         *value += bonus - *value * bonus.abs() / HISTORY_LIMIT;
         *value = (*value).clamp(-HISTORY_LIMIT, HISTORY_LIMIT);
     }
+<<<<<<< HEAD
     fn order(
         &self,
         board: &Board,
@@ -426,6 +431,10 @@ impl Searcher {
     ) {
         let side = board.side_to_move() as usize;
         let counter = previous.and_then(|mv| self.counters[side][move_index(mv)]);
+=======
+    fn order(&self, board: &Board, moves: &mut [Move], hash: Option<Move>, ply: usize) {
+        let side = board.side_to_move() as usize;
+>>>>>>> origin/master
         moves.sort_unstable_by_key(|&m| {
             if Some(m) == hash {
                 return 2_000_000;
@@ -442,15 +451,24 @@ impl Searcher {
             if is_castling(board, m) {
                 return 830_000;
             }
+<<<<<<< HEAD
+=======
+            if ply < MAX_PLY && self.counters[side][move_index(m)] == Some(m) {
+                return 720_000;
+            }
+>>>>>>> origin/master
             if ply < MAX_PLY && self.killers[ply][0] == Some(m) {
                 return 800_000;
             }
             if ply < MAX_PLY && self.killers[ply][1] == Some(m) {
                 return 790_000;
             }
+<<<<<<< HEAD
             if counter == Some(m) {
                 return 780_000;
             }
+=======
+>>>>>>> origin/master
             self.history[side][m.from as usize][m.to as usize]
         });
         moves.reverse();
@@ -495,7 +513,10 @@ impl Searcher {
         beta: i32,
         ply: usize,
         fictional: bool,
+<<<<<<< HEAD
         previous: Option<Move>,
+=======
+>>>>>>> origin/master
     ) -> i32 {
         self.nodes.fetch_add(1, Ordering::Relaxed);
         self.seldepth = self.seldepth.max(ply);
@@ -512,6 +533,7 @@ impl Searcher {
         if !fictional {
             self.hash_path[ply] = key;
         }
+<<<<<<< HEAD
         // A mate cannot be delivered in fewer than `ply` moves. Tightening
         // the window here also avoids spending nodes proving impossible mate
         // distances once a forced mate score is already in the window.
@@ -520,6 +542,8 @@ impl Searcher {
         if alpha >= beta {
             return alpha;
         }
+=======
+>>>>>>> origin/master
         let in_check = !board.checkers().is_empty();
         let stand = crate::eval::evaluate(board);
         if !in_check {
@@ -550,7 +574,11 @@ impl Searcher {
             };
         }
         let tt_move = self.tt.probe(key).and_then(|e| e.best);
+<<<<<<< HEAD
         self.order(board, &mut moves, tt_move, previous, ply);
+=======
+        self.order(board, &mut moves, tt_move, ply);
+>>>>>>> origin/master
         for mv in moves {
             let mut child = board.clone();
             child.play_unchecked(mv);
@@ -564,7 +592,11 @@ impl Searcher {
             {
                 continue;
             }
+<<<<<<< HEAD
             let score = -self.quiescence(&child, -beta, -alpha, ply + 1, fictional, Some(mv));
+=======
+            let score = -self.quiescence(&child, -beta, -alpha, ply + 1, fictional);
+>>>>>>> origin/master
             if self.stop.load(Ordering::Relaxed) {
                 return alpha;
             }
@@ -586,10 +618,16 @@ impl Searcher {
         pv: bool,
         fictional: bool,
         excluded: Option<Move>,
+<<<<<<< HEAD
         previous: Option<Move>,
     ) -> i32 {
         if depth <= 0 {
             return self.quiescence(board, alpha, beta, ply, fictional, previous);
+=======
+    ) -> i32 {
+        if depth <= 0 {
+            return self.quiescence(board, alpha, beta, ply, fictional);
+>>>>>>> origin/master
         }
         self.nodes.fetch_add(1, Ordering::Relaxed);
         self.seldepth = self.seldepth.max(ply);
@@ -608,6 +646,7 @@ impl Searcher {
             self.hash_path[ply] = key;
         }
 
+<<<<<<< HEAD
         // Mate-distance pruning: any mate score at this ply is bounded by
         // the number of moves still available before the terminal position.
         alpha = alpha.max(-MATE + ply as i32);
@@ -616,6 +655,8 @@ impl Searcher {
             return alpha;
         }
 
+=======
+>>>>>>> origin/master
         let original_alpha = alpha;
         let hit = self.tt.probe(key);
         if excluded.is_none() {
@@ -662,7 +703,10 @@ impl Searcher {
                     false,
                     true,
                     None,
+<<<<<<< HEAD
                     None,
+=======
+>>>>>>> origin/master
                 );
                 if self.stop.load(Ordering::Relaxed) {
                     return alpha;
@@ -675,6 +719,7 @@ impl Searcher {
                             0
                         };
                     }
+<<<<<<< HEAD
                     let verify = self.search(
                         board,
                         depth - 1,
@@ -686,6 +731,10 @@ impl Searcher {
                         None,
                         previous,
                     );
+=======
+                    let verify =
+                        self.search(board, depth - 1, beta - 1, beta, ply, pv, fictional, None);
+>>>>>>> origin/master
                     if verify >= beta {
                         return verify;
                     }
@@ -706,7 +755,11 @@ impl Searcher {
                 };
             }
             if depth <= 2 && static_eval + 300 * depth < alpha {
+<<<<<<< HEAD
                 return self.quiescence(board, alpha, beta, ply, fictional, previous);
+=======
+                return self.quiescence(board, alpha, beta, ply, fictional);
+>>>>>>> origin/master
             }
         }
 
@@ -714,7 +767,11 @@ impl Searcher {
         if moves.is_empty() {
             return if in_check { -MATE + ply as i32 } else { 0 };
         }
+<<<<<<< HEAD
         self.order(board, &mut moves, hit.and_then(|e| e.best), previous, ply);
+=======
+        self.order(board, &mut moves, hit.and_then(|e| e.best), ply);
+>>>>>>> origin/master
         let mut best_score = -INF;
         let mut best_move = None;
         let mut legal = 0;
@@ -770,7 +827,10 @@ impl Searcher {
                             false,
                             fictional,
                             Some(mv),
+<<<<<<< HEAD
                             previous,
+=======
+>>>>>>> origin/master
                         );
                         if probe < tt_score - 2 * depth {
                             next_depth += 1;
@@ -786,7 +846,10 @@ impl Searcher {
                     pv,
                     fictional,
                     None,
+<<<<<<< HEAD
                     Some(mv),
+=======
+>>>>>>> origin/master
                 )
             } else {
                 // Lower the reduction on moves whose history is promising.
@@ -823,7 +886,10 @@ impl Searcher {
                     false,
                     fictional,
                     None,
+<<<<<<< HEAD
                     Some(mv),
+=======
+>>>>>>> origin/master
                 );
                 if s > alpha && red > 0 {
                     s = -self.search(
@@ -835,7 +901,10 @@ impl Searcher {
                         false,
                         fictional,
                         None,
+<<<<<<< HEAD
                         Some(mv),
+=======
+>>>>>>> origin/master
                     );
                 }
                 if s > alpha && s < beta {
@@ -848,7 +917,10 @@ impl Searcher {
                         pv,
                         fictional,
                         None,
+<<<<<<< HEAD
                         Some(mv),
+=======
+>>>>>>> origin/master
                     );
                 }
                 s
@@ -868,9 +940,13 @@ impl Searcher {
             }
             if alpha >= beta {
                 if !capture && ply < MAX_PLY {
+<<<<<<< HEAD
                     if let Some(previous) = previous {
                         self.counters[history_side][move_index(previous)] = Some(mv);
                     }
+=======
+                    self.counters[history_side][move_index(mv)] = Some(mv);
+>>>>>>> origin/master
                     if self.killers[ply][0] != Some(mv) {
                         self.killers[ply][1] = self.killers[ply][0];
                         self.killers[ply][0] = Some(mv);
@@ -920,6 +996,7 @@ impl Searcher {
             let mut score;
             loop {
                 self.root_best = best;
+<<<<<<< HEAD
                 score = self.search(
                     &board,
                     depth as i32,
@@ -931,6 +1008,9 @@ impl Searcher {
                     None,
                     None,
                 );
+=======
+                score = self.search(&board, depth as i32, alpha, beta, 0, true, false, None);
+>>>>>>> origin/master
                 if self.stop.load(Ordering::Relaxed) {
                     break;
                 }

@@ -371,6 +371,7 @@ pub fn evaluate(board: &Board) -> i32 {
                 let r = sq.relative_to(color).rank() as i32;
                 white_score += sign * (10 + r * r * 3);
                 white_eg += sign * (12 + r * r * 5);
+<<<<<<< HEAD
 
                 // King support makes an advanced passer much harder to stop,
                 // while a nearby enemy king can blockade it. Keep these terms
@@ -379,6 +380,8 @@ pub fn evaluate(board: &Board) -> i32 {
                 let enemy_king_distance = king_distance(king_sq[1 - ci], sq);
                 white_eg += sign * (7 - own_king_distance) * (r + 1) * 2;
                 white_eg -= sign * (7 - enemy_king_distance) * (r + 1) * 3;
+=======
+>>>>>>> origin/master
             }
 
             // Open file: no enemy pawn anywhere on this file.
@@ -480,6 +483,7 @@ pub fn evaluate(board: &Board) -> i32 {
     relative + TEMPO
 }
 
+<<<<<<< HEAD
 /// Chebyshev distance, the number of king moves needed to reach a square.
 fn king_distance(a: Square, b: Square) -> i32 {
     (a.file() as i32 - b.file() as i32)
@@ -487,6 +491,8 @@ fn king_distance(a: Square, b: Square) -> i32 {
         .max((a.rank() as i32 - b.rank() as i32).abs())
 }
 
+=======
+>>>>>>> origin/master
 /// Squares attacked by the pawns of `color`.
 fn pawn_attacks(color: Color, pawns: BitBoard) -> BitBoard {
     let dr = if color == Color::White { 1 } else { -1 };
@@ -780,6 +786,7 @@ mod tests {
     }
 
     #[test]
+<<<<<<< HEAD
     fn king_support_improves_a_passed_pawn_in_the_endgame() {
         let supported = eval("8/8/8/3k4/8/3P4/8/3K4 w - - 0 1");
         let distant_king = eval("8/8/8/3k4/8/3P4/8/K7 w - - 0 1");
@@ -800,6 +807,8 @@ mod tests {
     }
 
     #[test]
+=======
+>>>>>>> origin/master
     fn bishop_pair_is_rewarded() {
         let pair = eval("8/8/8/3k4/8/8/8/3BBK2 w - - 0 1");
         let solo = eval("8/8/8/3k4/8/8/8/3B1K2 w - - 0 1");
